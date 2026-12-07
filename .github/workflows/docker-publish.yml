@@ -28,4 +28,5 @@ jobs:
           push: true
           tags: |
             ghcr.io/farham4371/xray-vless-singleport:v3.12.0
+            ghcr.io/farham4371/xray-vless-singleport:v3.12.1
             ghcr.io/farham4371/xray-vless-singleport:latest
