@@ -22,8 +22,10 @@ http {
         server_name _;
 
         # 3x-ui panel: login page, UI, /panel/api/*
+        # __PANEL_UPSTREAM__ is filled in by the entrypoint with the address
+        # the panel was actually reached on (127.0.0.1:2053 or [::1]:2053).
         location / {
-            proxy_pass http://127.0.0.1:2053;
+            proxy_pass http://__PANEL_UPSTREAM__;
             proxy_http_version 1.1;
             proxy_set_header Host $host;
             proxy_set_header X-Real-IP $remote_addr;
