@@ -80,7 +80,7 @@ XUI_PID=$!
 # later if the discovered upstream differs. Config + prefix live in /tmp
 # (see header note: /etc/nginx is not writable on AcquaCloud).
 echo "[entry] starting nginx early on $PORT (panel upstream 127.0.0.1:2053)..."
-mkdir -p /tmp/nginx
+mkdir -p /tmp/nginx/logs /tmp/nginx/client_body_temp /tmp/nginx/proxy_temp /tmp/nginx/fastcgi_temp /tmp/nginx/uwsgi_temp /tmp/nginx/scgi_temp
 sed -e "s/__PORT__/$PORT/g" -e "s/__PANEL_UPSTREAM__/127.0.0.1:2053/g" /etc/nginx/nginx.conf.template > /tmp/nginx.conf
 nginx -c /tmp/nginx.conf -p /tmp/nginx/ -t || { echo "[entry] FATAL: nginx -t failed" >&2; exit 1; }
 nginx -c /tmp/nginx.conf -p /tmp/nginx/ -g 'daemon off;' &
