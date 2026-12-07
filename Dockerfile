@@ -19,6 +19,15 @@ ENV XUI_ENABLE_FAIL2BAN=false
 
 RUN apk add --no-cache nginx curl wget jq
 
+# AcquaCloud runs the container as a NON-ROOT user. x-ui dies at startup
+# if it cannot create /var/log/x-ui and its database under /app (the
+# base image's XUI_MAIN_FOLDER): "failed to create log folder
+# /var/log/x-ui: permission denied" and "Error initializing database:
+# unable to open database file". Pre-create the log dir and make both
+# paths world-writable so a non-root user can write them. (Root platforms
+# are unaffected.)
+RUN mkdir -p /var/log/x-ui && chmod 777 /var/log/x-ui && chmod 777 /app
+
 COPY nginx.conf.template /etc/nginx/nginx.conf.template
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
