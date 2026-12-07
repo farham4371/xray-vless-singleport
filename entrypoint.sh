@@ -51,7 +51,12 @@ PANEL_UPSTREAM=""
 i=0
 while [ $i -lt 180 ]; do
   for BASE in "http://127.0.0.1:2053" "http://[::1]:2053" "http://localhost:2053"; do
-    CODE=$(curl -s --noproxy '*' --max-time 5 -o /dev/null -w "%{http_code}" "$BASE/login" 2>/dev/null)
+    # NB: the `|| true` is REQUIRED — without it, `set -e` kills the script
+    # the first time curl fails (connection refused while the panel is
+    # still starting), because a failing command substitution in a plain
+    # assignment is fatal under `set -e`. (This exact bug killed the
+    # container ~5s after start on Shipzo deployment #6, commit 8b6a794.)
+    CODE=$(curl -s --noproxy '*' --max-time 5 -o /dev/null -w "%{http_code}" "$BASE/login" 2>/dev/null || true)
     if [ "$CODE" != "000" ] && [ "$CODE" != "" ]; then
       PANEL_BASE="$BASE"
       case "$BASE" in
