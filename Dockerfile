@@ -17,7 +17,7 @@ FROM ghcr.io/mhsanaei/3x-ui:v3.12.0
 # unprivileged PaaS container. Our own entrypoint replaces it, so disable it.
 ENV XUI_ENABLE_FAIL2BAN=false
 
-RUN apk add --no-cache nginx curl wget
+RUN apk add --no-cache nginx curl wget jq
 
 COPY nginx.conf.template /etc/nginx/nginx.conf.template
 COPY entrypoint.sh /entrypoint.sh

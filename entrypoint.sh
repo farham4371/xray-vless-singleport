@@ -36,6 +36,17 @@
 #   fetched before login is DEAD after login, and every API POST with it
 #   gets 403. The entrypoint MUST re-fetch /csrf-token AFTER a successful
 #   login and use the fresh post-login token for all inbound adds.
+# - the panel API creates clients DISABLED unless the client JSON says
+#   "enable":true: a client created without it has enable:false, and the
+#   Xray-config builder SKIPS disabled clients entirely (model.go: a
+#   client with enable:false is `continue`d out of the config), so the
+#   UUID is not in the running Xray at all and every session is closed
+#   immediately (WS close 1000) even though the UUID is "correct" and
+#   the panel shows the inbound enabled. This was the Shipzo round-6
+#   mystery: root 200, /vless 400, inbounds listed, UUID matching — but
+#   the handshake failed. The entrypoint therefore sets "enable":true
+#   on every client it creates, and repairs an existing inbound whose
+#   client is disabled by updating it (jq reads the list).
 # - nginx starts BEFORE the panel is ready (Acqua kills the deploy if
 #   nothing answers on $PORT within 60s, and the panel can take ~60s+ to
 #   start on a 0.13 vCPU / 128 MB container). nginx returns 502 for /
@@ -157,48 +168,54 @@ if [ -z "$CSRF_TOKEN" ]; then
 fi
 echo "[entry] CSRF token refreshed"
 
-# 6) Create the three WS inbounds if missing (idempotent).
+# 6) Ensure the three WS inbounds exist AND their client is enabled
+# (idempotent, so container restarts converge). Creates a missing inbound
+# with "enable":true on its client; if the inbound exists but its client
+# is disabled (the round-6 bug), updates the inbound to enable it.
+ensure_inbound() {
+  REMARK="$1"; JSONFILE="$2"
+  curl -fsS --noproxy '*' -b /tmp/cookies.txt "$PANEL_BASE/panel/api/inbounds/list" -o /tmp/inbounds.json 2>/dev/null || { echo "[entry] FATAL: could not list inbounds" >&2; exit 1; }
+  IB_ID=$(jq -r --arg r "$REMARK" '.obj[] | select(.remark==$r) | .id' /tmp/inbounds.json 2>/dev/null | head -1)
+  if [ -z "$IB_ID" ] || [ "$IB_ID" = "null" ]; then
+    echo "[entry] $REMARK missing — creating..."
+    RESP=$(curl -fsS --noproxy '*' -c /tmp/cookies.txt -b /tmp/cookies.txt -H "X-CSRF-Token: $CSRF_TOKEN" -H 'Content-Type: application/json' --data @"$JSONFILE" "$PANEL_BASE/panel/api/inbounds/add") || { echo "[entry] FATAL: add $REMARK failed (HTTP)" >&2; exit 1; }
+    case "$RESP" in
+      *'"success":true'*) echo "[entry] $REMARK created" ;;
+      *) echo "[entry] FATAL: add $REMARK rejected: $RESP" >&2; exit 1 ;;
+    esac
+    return
+  fi
+  CLIENT_ON=$(jq -r --arg r "$REMARK" '.obj[] | select(.remark==$r) | (.settings | if type=="string" then fromjson else . end) | .clients[0].enable' /tmp/inbounds.json 2>/dev/null | head -1)
+  if [ "$CLIENT_ON" = "true" ]; then
+    echo "[entry] $REMARK already exists with an enabled client — skipping"
+    return
+  fi
+  echo "[entry] $REMARK exists but its client is disabled — enabling via update..."
+  jq --argjson id "$IB_ID" '. + {id: $id}' "$JSONFILE" > /tmp/inbound-update.json
+  RESP=$(curl -fsS --noproxy '*' -c /tmp/cookies.txt -b /tmp/cookies.txt -H "X-CSRF-Token: $CSRF_TOKEN" -H 'Content-Type: application/json' --data @/tmp/inbound-update.json "$PANEL_BASE/panel/api/inbounds/update/$IB_ID") || { echo "[entry] FATAL: update $REMARK failed (HTTP)" >&2; exit 1; }
+  case "$RESP" in
+    *'"success":true'*) echo "[entry] $REMARK client enabled" ;;
+    *) echo "[entry] FATAL: update $REMARK rejected: $RESP" >&2; exit 1 ;;
+  esac
+}
+
 # --- VLESS WS :10001 /vless ---
 cat > /tmp/inbound-vless.json <<EOF
-{"up":0,"down":0,"total":0,"remark":"vless-ws","enable":true,"expiryTime":0,"listen":"127.0.0.1","port":10001,"protocol":"vless","settings":"{\"clients\":[{\"id\":\"$XRAY_UUID\",\"flow\":\"\",\"email\":\"vless\"}],\"decryption\":\"none\",\"fallbacks\":[]}","streamSettings":"{\"network\":\"ws\",\"security\":\"none\",\"wsSettings\":{\"path\":\"/vless\",\"headers\":{}}}","sniffing":"{\"enabled\":true,\"destOverride\":[\"http\",\"tls\",\"quic\",\"fakedns\"]}"}
+{"up":0,"down":0,"total":0,"remark":"vless-ws","enable":true,"expiryTime":0,"listen":"127.0.0.1","port":10001,"protocol":"vless","settings":"{\"clients\":[{\"id\":\"$XRAY_UUID\",\"flow\":\"\",\"email\":\"vless\",\"enable\":true}],\"decryption\":\"none\",\"fallbacks\":[]}","streamSettings":"{\"network\":\"ws\",\"security\":\"none\",\"wsSettings\":{\"path\":\"/vless\",\"headers\":{}}}","sniffing":"{\"enabled\":true,\"destOverride\":[\"http\",\"tls\",\"quic\",\"fakedns\"]}"}
 EOF
-if curl -fsS --noproxy '*' -b /tmp/cookies.txt "$PANEL_BASE/panel/api/inbounds/list" 2>/dev/null | grep -q '"remark":"vless-ws"'; then
-  echo "[entry] vless-ws already exists — skipping"
-else
-  RESP=$(curl -fsS --noproxy '*' -c /tmp/cookies.txt -b /tmp/cookies.txt -H "X-CSRF-Token: $CSRF_TOKEN" -H 'Content-Type: application/json' --data @/tmp/inbound-vless.json "$PANEL_BASE/panel/api/inbounds/add") || { echo "[entry] FATAL: add vless-ws failed (HTTP)" >&2; exit 1; }
-  case "$RESP" in
-    *'"success":true'*) echo "[entry] vless-ws created" ;;
-    *) echo "[entry] FATAL: add vless-ws rejected: $RESP" >&2; exit 1 ;;
-  esac
-fi
+ensure_inbound "vless-ws" /tmp/inbound-vless.json
 
 # --- VMess WS :10002 /vmess ---
 cat > /tmp/inbound-vmess.json <<EOF
-{"up":0,"down":0,"total":0,"remark":"vmess-ws","enable":true,"expiryTime":0,"listen":"127.0.0.1","port":10002,"protocol":"vmess","settings":"{\"clients\":[{\"id\":\"$XRAY_UUID\",\"alterId\":0,\"email\":\"vmess\"}],\"disableInsecureEncryption\":false}","streamSettings":"{\"network\":\"ws\",\"security\":\"none\",\"wsSettings\":{\"path\":\"/vmess\",\"headers\":{}}}","sniffing":"{\"enabled\":true,\"destOverride\":[\"http\",\"tls\",\"quic\",\"fakedns\"]}"}
+{"up":0,"down":0,"total":0,"remark":"vmess-ws","enable":true,"expiryTime":0,"listen":"127.0.0.1","port":10002,"protocol":"vmess","settings":"{\"clients\":[{\"id\":\"$XRAY_UUID\",\"alterId\":0,\"email\":\"vmess\",\"enable\":true}],\"disableInsecureEncryption\":false}","streamSettings":"{\"network\":\"ws\",\"security\":\"none\",\"wsSettings\":{\"path\":\"/vmess\",\"headers\":{}}}","sniffing":"{\"enabled\":true,\"destOverride\":[\"http\",\"tls\",\"quic\",\"fakedns\"]}"}
 EOF
-if curl -fsS --noproxy '*' -b /tmp/cookies.txt "$PANEL_BASE/panel/api/inbounds/list" 2>/dev/null | grep -q '"remark":"vmess-ws"'; then
-  echo "[entry] vmess-ws already exists — skipping"
-else
-  RESP=$(curl -fsS --noproxy '*' -c /tmp/cookies.txt -b /tmp/cookies.txt -H "X-CSRF-Token: $CSRF_TOKEN" -H 'Content-Type: application/json' --data @/tmp/inbound-vmess.json "$PANEL_BASE/panel/api/inbounds/add") || { echo "[entry] FATAL: add vmess-ws failed (HTTP)" >&2; exit 1; }
-  case "$RESP" in
-    *'"success":true'*) echo "[entry] vmess-ws created" ;;
-    *) echo "[entry] FATAL: add vmess-ws rejected: $RESP" >&2; exit 1 ;;
-  esac
-fi
+ensure_inbound "vmess-ws" /tmp/inbound-vmess.json
 
 # --- Trojan WS :10003 /trojan (password = the UUID) ---
 cat > /tmp/inbound-trojan.json <<EOF
-{"up":0,"down":0,"total":0,"remark":"trojan-ws","enable":true,"expiryTime":0,"listen":"127.0.0.1","port":10003,"protocol":"trojan","settings":"{\"clients\":[{\"password\":\"$XRAY_UUID\",\"email\":\"trojan\"}]}","streamSettings":"{\"network\":\"ws\",\"security\":\"none\",\"wsSettings\":{\"path\":\"/trojan\",\"headers\":{}}}","sniffing":"{\"enabled\":true,\"destOverride\":[\"http\",\"tls\",\"quic\",\"fakedns\"]}"}
+{"up":0,"down":0,"total":0,"remark":"trojan-ws","enable":true,"expiryTime":0,"listen":"127.0.0.1","port":10003,"protocol":"trojan","settings":"{\"clients\":[{\"password\":\"$XRAY_UUID\",\"email\":\"trojan\",\"enable\":true}]}","streamSettings":"{\"network\":\"ws\",\"security\":\"none\",\"wsSettings\":{\"path\":\"/trojan\",\"headers\":{}}}","sniffing":"{\"enabled\":true,\"destOverride\":[\"http\",\"tls\",\"quic\",\"fakedns\"]}"}
 EOF
-if curl -fsS --noproxy '*' -b /tmp/cookies.txt "$PANEL_BASE/panel/api/inbounds/list" 2>/dev/null | grep -q '"remark":"trojan-ws"'; then
-  echo "[entry] trojan-ws already exists — skipping"
-else
-  RESP=$(curl -fsS --noproxy '*' -c /tmp/cookies.txt -b /tmp/cookies.txt -H "X-CSRF-Token: $CSRF_TOKEN" -H 'Content-Type: application/json' --data @/tmp/inbound-trojan.json "$PANEL_BASE/panel/api/inbounds/add") || { echo "[entry] FATAL: add trojan-ws failed (HTTP)" >&2; exit 1; }
-  case "$RESP" in
-    *'"success":true'*) echo "[entry] trojan-ws created" ;;
-    *) echo "[entry] FATAL: add trojan-ws rejected: $RESP" >&2; exit 1 ;;
-  esac
-fi
+ensure_inbound "trojan-ws" /tmp/inbound-trojan.json
 
 # 7) Summary (remarks only — never print UUIDs or passwords).
 echo "[entry] inbounds now present:"
