@@ -29,12 +29,27 @@
 #   then send the token as X-CSRF-Token with the same cookie jar on every
 #   POST. Wrong credentials return HTTP 200 with success:false, NOT 403,
 #   so a 403 after this fix would mean the CSRF flow itself broke.
+#   CRITICAL (proven by Shipzo deployment #8/#9, round 4): the login
+#   handler calls session.SetLoginUser, which runs s.Clear() — it WIPES
+#   the pre-login CSRF token from the session ("the CSRF token above
+#   all, outlives the privilege change" is forbidden). So the token
+#   fetched before login is DEAD after login, and every API POST with it
+#   gets 403. The entrypoint MUST re-fetch /csrf-token AFTER a successful
+#   login and use the fresh post-login token for all inbound adds.
 # - nginx starts BEFORE the panel is ready (Acqua kills the deploy if
 #   nothing answers on $PORT within 60s, and the panel can take ~60s+ to
 #   start on a 0.13 vCPU / 128 MB container). nginx returns 502 for /
 #   until the panel is up, then 200; /vless, /vmess, /trojan return 502
 #   until Xray is up. The final config is reloaded if the discovered
 #   panel upstream differs from the 127.0.0.1:2053 default.
+# - the nginx config lives in /tmp (NOT /etc/nginx): AcquaCloud runs the
+#   container as a non-root user and /etc/nginx is NOT writable there, so
+#   writing /etc/nginx/nginx.conf dies with "Permission denied" and
+#   `set -e` kills the container in ~4s (Acqua deploy #5, round 4).
+#   nginx is started with `-c /tmp/nginx.conf -p /tmp/nginx/` so its
+#   temp paths also resolve under /tmp. The template is read from
+#   /etc/nginx/nginx.conf.template (readable everywhere); only the
+#   generated config moves to /tmp.
 # - every later API call and the nginx panel upstream use the discovered
 #   base URL instead of a hardcoded 127.0.0.1.
 set -e
@@ -62,11 +77,13 @@ XUI_PID=$!
 
 # 2b) Start nginx EARLY on $PORT with the default panel upstream, so the
 # platform health check sees a listening port within seconds. Reloaded
-# later if the discovered upstream differs.
+# later if the discovered upstream differs. Config + prefix live in /tmp
+# (see header note: /etc/nginx is not writable on AcquaCloud).
 echo "[entry] starting nginx early on $PORT (panel upstream 127.0.0.1:2053)..."
-sed -e "s/__PORT__/$PORT/g" -e "s/__PANEL_UPSTREAM__/127.0.0.1:2053/g" /etc/nginx/nginx.conf.template > /etc/nginx/nginx.conf
-nginx -t || { echo "[entry] FATAL: nginx -t failed" >&2; exit 1; }
-nginx -g 'daemon off;' &
+mkdir -p /tmp/nginx
+sed -e "s/__PORT__/$PORT/g" -e "s/__PANEL_UPSTREAM__/127.0.0.1:2053/g" /etc/nginx/nginx.conf.template > /tmp/nginx.conf
+nginx -c /tmp/nginx.conf -p /tmp/nginx/ -t || { echo "[entry] FATAL: nginx -t failed" >&2; exit 1; }
+nginx -c /tmp/nginx.conf -p /tmp/nginx/ -g 'daemon off;' &
 NGINX_PID=$!
 echo "[entry] nginx started (pid $NGINX_PID)"
 
@@ -127,6 +144,19 @@ case "$LOGIN_RESP" in
   *) echo "[entry] FATAL: login rejected: $LOGIN_RESP" >&2; exit 1 ;;
 esac
 
+# 5b) Re-fetch the CSRF token AFTER login. The login handler clears the
+# session (SetLoginUser -> s.Clear()), which wipes the pre-login token —
+# using it on any API POST returns 403. The fresh token lives in the
+# logged-in session (same cookie jar).
+echo "[entry] refreshing CSRF token after login..."
+CSRF_RESP=$(curl -s --noproxy '*' -c /tmp/cookies.txt -b /tmp/cookies.txt --max-time 10 "$PANEL_BASE/csrf-token" 2>/dev/null || true)
+CSRF_TOKEN=$(printf '%s' "$CSRF_RESP" | sed -n 's/.*"obj":"\([^"]*\)".*/\1/p')
+if [ -z "$CSRF_TOKEN" ]; then
+  echo "[entry] FATAL: could not refresh CSRF token after login: $CSRF_RESP" >&2
+  exit 1
+fi
+echo "[entry] CSRF token refreshed"
+
 # 6) Create the three WS inbounds if missing (idempotent).
 # --- VLESS WS :10001 /vless ---
 cat > /tmp/inbound-vless.json <<EOF
@@ -178,9 +208,9 @@ curl -fsS --noproxy '*' -b /tmp/cookies.txt "$PANEL_BASE/panel/api/inbounds/list
 # regenerate the nginx config and reload.
 if [ "$PANEL_UPSTREAM" != "127.0.0.1:2053" ]; then
   echo "[entry] panel upstream is $PANEL_UPSTREAM — reloading nginx..."
-  sed -e "s/__PORT__/$PORT/g" -e "s/__PANEL_UPSTREAM__/$PANEL_UPSTREAM/g" /etc/nginx/nginx.conf.template > /etc/nginx/nginx.conf
-  nginx -t || { echo "[entry] FATAL: nginx -t failed on reload config" >&2; exit 1; }
-  nginx -s reload || { echo "[entry] FATAL: nginx reload failed" >&2; exit 1; }
+  sed -e "s/__PORT__/$PORT/g" -e "s/__PANEL_UPSTREAM__/$PANEL_UPSTREAM/g" /etc/nginx/nginx.conf.template > /tmp/nginx.conf
+  nginx -c /tmp/nginx.conf -p /tmp/nginx/ -t || { echo "[entry] FATAL: nginx -t failed on reload config" >&2; exit 1; }
+  nginx -c /tmp/nginx.conf -p /tmp/nginx/ -s reload || { echo "[entry] FATAL: nginx reload failed" >&2; exit 1; }
   echo "[entry] nginx reloaded with upstream $PANEL_UPSTREAM"
 else
   echo "[entry] panel upstream is the default 127.0.0.1:2053 — no reload needed"
