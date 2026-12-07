@@ -4,20 +4,38 @@
 # to any file that leaves the container). Transient files live in /tmp.
 # Required env: XRAY_UUID, XUI_PASSWORD.
 # Optional env: XUI_USER (default admin), PORT (default 8080).
-# Flow: set panel creds via CLI -> start x-ui in background -> wait for the
-# panel -> log in via API -> create the 3 WS inbounds if missing (idempotent,
-# so container restarts converge) -> nginx in foreground on $PORT.
+# Flow: set panel creds via CLI -> start x-ui in background -> start nginx
+# EARLY on $PORT (so the platform sees the port listening within seconds,
+# even while the panel is still starting) -> wait for the panel -> fetch a
+# CSRF token -> log in via API -> create the 3 WS inbounds if missing
+# (idempotent, so container restarts converge) -> reload nginx if the panel
+# upstream differs -> wait on nginx (foreground keep-alive).
 #
-# Robustness (learned live on Shipzo 2026-12-07, where the panel log showed
-# "Web server running HTTP on [::]:2053" yet the old 60s curl loop on
-# 127.0.0.1:2053/login never succeeded and the container FATAL-exited):
+# Robustness (learned live on Shipzo/Acqua/Hostly 2026-12-07):
 # - loopback calls use --noproxy '*' (some PaaS runtimes inject http_proxy
 #   env vars, and curl would send localhost traffic to the proxy and fail);
 # - the wait tries 127.0.0.1, [::1] and localhost in turn (the panel binds
 #   [::]:2053, which is not always reachable over IPv4 loopback), accepts
 #   ANY HTTP status as "answering" (a 302/404 still proves the server is
 #   up), waits up to 180s, and records the working base URL;
-# - every later API call and the nginx panel upstream use that discovered
+# - the wait loop's curl probe MUST have `|| true`: without it, `set -e`
+#   kills the script on the first refused probe (curl exit 7), because a
+#   failing command substitution in a plain assignment is fatal under
+#   `set -e`. (This exact bug killed the container ~5s after start on
+#   Shipzo deployment #6 and Acqua deploy #3, commit 8b6a794.)
+# - 3x-ui v3.12.0 protects POST /login (and all panel API POSTs) with a
+#   CSRF middleware: a bare login POST is rejected 403. The fix is the
+#   documented flow — GET /csrf-token (public, sets the session cookie),
+#   then send the token as X-CSRF-Token with the same cookie jar on every
+#   POST. Wrong credentials return HTTP 200 with success:false, NOT 403,
+#   so a 403 after this fix would mean the CSRF flow itself broke.
+# - nginx starts BEFORE the panel is ready (Acqua kills the deploy if
+#   nothing answers on $PORT within 60s, and the panel can take ~60s+ to
+#   start on a 0.13 vCPU / 128 MB container). nginx returns 502 for /
+#   until the panel is up, then 200; /vless, /vmess, /trojan return 502
+#   until Xray is up. The final config is reloaded if the discovered
+#   panel upstream differs from the 127.0.0.1:2053 default.
+# - every later API call and the nginx panel upstream use the discovered
 #   base URL instead of a hardcoded 127.0.0.1.
 set -e
 
@@ -42,6 +60,16 @@ echo "[entry] starting x-ui..."
 /app/x-ui > /tmp/x-ui.log 2>&1 &
 XUI_PID=$!
 
+# 2b) Start nginx EARLY on $PORT with the default panel upstream, so the
+# platform health check sees a listening port within seconds. Reloaded
+# later if the discovered upstream differs.
+echo "[entry] starting nginx early on $PORT (panel upstream 127.0.0.1:2053)..."
+sed -e "s/__PORT__/$PORT/g" -e "s/__PANEL_UPSTREAM__/127.0.0.1:2053/g" /etc/nginx/nginx.conf.template > /etc/nginx/nginx.conf
+nginx -t || { echo "[entry] FATAL: nginx -t failed" >&2; exit 1; }
+nginx -g 'daemon off;' &
+NGINX_PID=$!
+echo "[entry] nginx started (pid $NGINX_PID)"
+
 # 3) Wait for the panel login page (max 180s). Any HTTP status counts as
 # answering; only 000 (no connection at all) keeps waiting. Try IPv4
 # loopback, IPv6 loopback and localhost in turn each round.
@@ -54,8 +82,7 @@ while [ $i -lt 180 ]; do
     # NB: the `|| true` is REQUIRED — without it, `set -e` kills the script
     # the first time curl fails (connection refused while the panel is
     # still starting), because a failing command substitution in a plain
-    # assignment is fatal under `set -e`. (This exact bug killed the
-    # container ~5s after start on Shipzo deployment #6, commit 8b6a794.)
+    # assignment is fatal under `set -e`.
     CODE=$(curl -s --noproxy '*' --max-time 5 -o /dev/null -w "%{http_code}" "$BASE/login" 2>/dev/null || true)
     if [ "$CODE" != "000" ] && [ "$CODE" != "" ]; then
       PANEL_BASE="$BASE"
@@ -76,19 +103,31 @@ if [ -z "$PANEL_BASE" ]; then
   exit 1
 fi
 
-# 4) Log in via the API (session cookie stays in /tmp, container-local).
+# 4) CSRF token (3x-ui v3.12.0 requires X-CSRF-Token on every POST).
+# GET /csrf-token is public and sets the session cookie; the same cookie
+# jar must be used for the token fetch, the login and all API calls.
+echo "[entry] fetching CSRF token..."
+CSRF_RESP=$(curl -s --noproxy '*' -c /tmp/cookies.txt -b /tmp/cookies.txt --max-time 10 "$PANEL_BASE/csrf-token" 2>/dev/null || true)
+CSRF_TOKEN=$(printf '%s' "$CSRF_RESP" | sed -n 's/.*"obj":"\([^"]*\)".*/\1/p')
+if [ -z "$CSRF_TOKEN" ]; then
+  echo "[entry] FATAL: could not get CSRF token: $CSRF_RESP" >&2
+  exit 1
+fi
+echo "[entry] CSRF token OK"
+
+# 5) Log in via the API (session cookie stays in /tmp, container-local).
 echo "[entry] logging in to the panel API..."
 cat > /tmp/login.json <<EOF
 {"username":"$XUI_USER","password":"$XUI_PASSWORD"}
 EOF
-LOGIN_RESP=$(curl -fsS --noproxy '*' -c /tmp/cookies.txt -H 'Content-Type: application/json' --data @/tmp/login.json "$PANEL_BASE/login") || { echo "[entry] FATAL: login request failed" >&2; exit 1; }
+LOGIN_RESP=$(curl -s --noproxy '*' -c /tmp/cookies.txt -b /tmp/cookies.txt -H "X-CSRF-Token: $CSRF_TOKEN" -H 'Content-Type: application/json' --data @/tmp/login.json -w "\n%{http_code}" "$PANEL_BASE/login" 2>/dev/null || true)
 rm -f /tmp/login.json
 case "$LOGIN_RESP" in
   *'"success":true'*) echo "[entry] login OK" ;;
   *) echo "[entry] FATAL: login rejected: $LOGIN_RESP" >&2; exit 1 ;;
 esac
 
-# 5) Create the three WS inbounds if missing (idempotent).
+# 6) Create the three WS inbounds if missing (idempotent).
 # --- VLESS WS :10001 /vless ---
 cat > /tmp/inbound-vless.json <<EOF
 {"up":0,"down":0,"total":0,"remark":"vless-ws","enable":true,"expiryTime":0,"listen":"127.0.0.1","port":10001,"protocol":"vless","settings":"{\"clients\":[{\"id\":\"$XRAY_UUID\",\"flow\":\"\",\"email\":\"vless\"}],\"decryption\":\"none\",\"fallbacks\":[]}","streamSettings":"{\"network\":\"ws\",\"security\":\"none\",\"wsSettings\":{\"path\":\"/vless\",\"headers\":{}}}","sniffing":"{\"enabled\":true,\"destOverride\":[\"http\",\"tls\",\"quic\",\"fakedns\"]}"}
@@ -96,7 +135,7 @@ EOF
 if curl -fsS --noproxy '*' -b /tmp/cookies.txt "$PANEL_BASE/panel/api/inbounds/list" 2>/dev/null | grep -q '"remark":"vless-ws"'; then
   echo "[entry] vless-ws already exists — skipping"
 else
-  RESP=$(curl -fsS --noproxy '*' -b /tmp/cookies.txt -H 'Content-Type: application/json' --data @/tmp/inbound-vless.json "$PANEL_BASE/panel/api/inbounds/add") || { echo "[entry] FATAL: add vless-ws failed (HTTP)" >&2; exit 1; }
+  RESP=$(curl -fsS --noproxy '*' -c /tmp/cookies.txt -b /tmp/cookies.txt -H "X-CSRF-Token: $CSRF_TOKEN" -H 'Content-Type: application/json' --data @/tmp/inbound-vless.json "$PANEL_BASE/panel/api/inbounds/add") || { echo "[entry] FATAL: add vless-ws failed (HTTP)" >&2; exit 1; }
   case "$RESP" in
     *'"success":true'*) echo "[entry] vless-ws created" ;;
     *) echo "[entry] FATAL: add vless-ws rejected: $RESP" >&2; exit 1 ;;
@@ -110,7 +149,7 @@ EOF
 if curl -fsS --noproxy '*' -b /tmp/cookies.txt "$PANEL_BASE/panel/api/inbounds/list" 2>/dev/null | grep -q '"remark":"vmess-ws"'; then
   echo "[entry] vmess-ws already exists — skipping"
 else
-  RESP=$(curl -fsS --noproxy '*' -b /tmp/cookies.txt -H 'Content-Type: application/json' --data @/tmp/inbound-vmess.json "$PANEL_BASE/panel/api/inbounds/add") || { echo "[entry] FATAL: add vmess-ws failed (HTTP)" >&2; exit 1; }
+  RESP=$(curl -fsS --noproxy '*' -c /tmp/cookies.txt -b /tmp/cookies.txt -H "X-CSRF-Token: $CSRF_TOKEN" -H 'Content-Type: application/json' --data @/tmp/inbound-vmess.json "$PANEL_BASE/panel/api/inbounds/add") || { echo "[entry] FATAL: add vmess-ws failed (HTTP)" >&2; exit 1; }
   case "$RESP" in
     *'"success":true'*) echo "[entry] vmess-ws created" ;;
     *) echo "[entry] FATAL: add vmess-ws rejected: $RESP" >&2; exit 1 ;;
@@ -124,21 +163,30 @@ EOF
 if curl -fsS --noproxy '*' -b /tmp/cookies.txt "$PANEL_BASE/panel/api/inbounds/list" 2>/dev/null | grep -q '"remark":"trojan-ws"'; then
   echo "[entry] trojan-ws already exists — skipping"
 else
-  RESP=$(curl -fsS --noproxy '*' -b /tmp/cookies.txt -H 'Content-Type: application/json' --data @/tmp/inbound-trojan.json "$PANEL_BASE/panel/api/inbounds/add") || { echo "[entry] FATAL: add trojan-ws failed (HTTP)" >&2; exit 1; }
+  RESP=$(curl -fsS --noproxy '*' -c /tmp/cookies.txt -b /tmp/cookies.txt -H "X-CSRF-Token: $CSRF_TOKEN" -H 'Content-Type: application/json' --data @/tmp/inbound-trojan.json "$PANEL_BASE/panel/api/inbounds/add") || { echo "[entry] FATAL: add trojan-ws failed (HTTP)" >&2; exit 1; }
   case "$RESP" in
     *'"success":true'*) echo "[entry] trojan-ws created" ;;
     *) echo "[entry] FATAL: add trojan-ws rejected: $RESP" >&2; exit 1 ;;
   esac
 fi
 
-# 6) Summary (remarks only — never print UUIDs or passwords).
+# 7) Summary (remarks only — never print UUIDs or passwords).
 echo "[entry] inbounds now present:"
 curl -fsS --noproxy '*' -b /tmp/cookies.txt "$PANEL_BASE/panel/api/inbounds/list" 2>/dev/null | grep -o '"remark":"[^"]*"' || echo "[entry] WARNING: could not list inbounds for summary"
 
-# 7) nginx on $PORT in the foreground (x-ui keeps running in background).
-# The panel upstream uses the address the wait loop actually reached.
-echo "[entry] generating nginx config for port $PORT (panel upstream $PANEL_UPSTREAM)..."
-sed -e "s/__PORT__/$PORT/g" -e "s/__PANEL_UPSTREAM__/$PANEL_UPSTREAM/g" /etc/nginx/nginx.conf.template > /etc/nginx/nginx.conf
-nginx -t || { echo "[entry] FATAL: nginx -t failed" >&2; exit 1; }
-echo "[entry] starting nginx on $PORT (x-ui pid $XUI_PID in background)"
-exec nginx -g 'daemon off;'
+# 8) If the discovered panel upstream differs from the early default,
+# regenerate the nginx config and reload.
+if [ "$PANEL_UPSTREAM" != "127.0.0.1:2053" ]; then
+  echo "[entry] panel upstream is $PANEL_UPSTREAM — reloading nginx..."
+  sed -e "s/__PORT__/$PORT/g" -e "s/__PANEL_UPSTREAM__/$PANEL_UPSTREAM/g" /etc/nginx/nginx.conf.template > /etc/nginx/nginx.conf
+  nginx -t || { echo "[entry] FATAL: nginx -t failed on reload config" >&2; exit 1; }
+  nginx -s reload || { echo "[entry] FATAL: nginx reload failed" >&2; exit 1; }
+  echo "[entry] nginx reloaded with upstream $PANEL_UPSTREAM"
+else
+  echo "[entry] panel upstream is the default 127.0.0.1:2053 — no reload needed"
+fi
+
+# 9) Keep the container alive on nginx (x-ui runs in the background).
+# If nginx exits, the container stops and the platform restarts it.
+echo "[entry] setup complete — serving on $PORT (x-ui pid $XUI_PID, nginx pid $NGINX_PID)"
+wait $NGINX_PID
