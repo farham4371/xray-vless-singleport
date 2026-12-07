@@ -51,7 +51,7 @@ PANEL_UPSTREAM=""
 i=0
 while [ $i -lt 180 ]; do
   for BASE in "http://127.0.0.1:2053" "http://[::1]:2053" "http://localhost:2053"; do
-    CODE=$(curl -s --noproxy '*' --max-time 5 -o /dev/null -w "%{http_code}" "$BASE/login" 2>/dev/null || echo 000)
+    CODE=$(curl -s --noproxy '*' --max-time 5 -o /dev/null -w "%{http_code}" "$BASE/login" 2>/dev/null)
     if [ "$CODE" != "000" ] && [ "$CODE" != "" ]; then
       PANEL_BASE="$BASE"
       case "$BASE" in
