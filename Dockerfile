@@ -20,13 +20,18 @@ ENV XUI_ENABLE_FAIL2BAN=false
 RUN apk add --no-cache nginx curl wget jq
 
 # AcquaCloud runs the container as a NON-ROOT user. x-ui dies at startup
-# if it cannot create /var/log/x-ui and its database under /app (the
-# base image's XUI_MAIN_FOLDER): "failed to create log folder
-# /var/log/x-ui: permission denied" and "Error initializing database:
-# unable to open database file". Pre-create the log dir and make both
-# paths world-writable so a non-root user can write them. (Root platforms
-# are unaffected.)
-RUN mkdir -p /var/log/x-ui && chmod 777 /var/log/x-ui && chmod 777 /app
+# if it cannot write its database: the base image declares
+# VOLUME ["/etc/x-ui"], so the default DB folder /etc/x-ui is a root-owned
+# 755 volume at runtime and the DB file cannot be created there
+# ("Error initializing database: unable to open database file").
+# A Dockerfile chmod on a VOLUME path is discarded at runtime, so instead
+# redirect the DB (and the node-token keyring, which also defaults under
+# /etc/x-ui) to a writable temp dir via env. The log folder /var/log/x-ui
+# is pre-created world-writable for the same reason. (Root platforms are
+# unaffected. No data persists on any of these PaaS platforms anyway.)
+ENV XUI_DB_FOLDER=/tmp/x-ui-db
+ENV XUI_NODE_TOKEN_KEY_FILE=/tmp/x-ui-db/node_token_key.json
+RUN mkdir -p /var/log/x-ui && chmod 777 /var/log/x-ui
 
 COPY nginx.conf.template /etc/nginx/nginx.conf.template
 COPY entrypoint.sh /entrypoint.sh
